@@ -1,0 +1,7 @@
+pandas
+requests
+yfinance
+lxml
+python-dotenv
+python-telegram-bot[job-queue]
+mplfinance
