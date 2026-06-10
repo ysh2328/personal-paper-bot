@@ -30,10 +30,12 @@ ACCOUNT_PRODUCT_CODE = os.getenv("KIS_PAPER_ACCOUNT_PRODUCT_CODE", "01").strip()
 ORDER_ENABLED = os.getenv("KIS_PAPER_ORDER_ENABLED", "false").lower() == "true"
 DAYTIME_ORDER_ENABLED = os.getenv("KIS_PAPER_DAYTIME_ORDER_ENABLED", "false").lower() == "true"
 
-TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "60"))
-STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "13"))
+TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "57"))
+STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "14"))
 RUSSELL_TAKE_PROFIT_PCT = float(os.getenv("RUSSELL_TAKE_PROFIT_PCT", "80"))
-RUSSELL_STOP_LOSS_PCT = float(os.getenv("RUSSELL_STOP_LOSS_PCT", "20"))
+RUSSELL_STOP_LOSS_PCT = float(os.getenv("RUSSELL_STOP_LOSS_PCT", "18"))
+MAX_HOLD_DAYS = int(os.getenv("MAX_HOLD_DAYS", "168"))
+RUSSELL_MAX_HOLD_DAYS = int(os.getenv("RUSSELL_MAX_HOLD_DAYS", str(MAX_HOLD_DAYS)))
 SCAN_CANDIDATE_DAYS = int(os.getenv("SCAN_CANDIDATE_DAYS", "14"))
 POSITION_SIZE_PCT = float(os.getenv("PERSONAL_POSITION_SIZE_PCT", "10"))
 MAX_OPEN_POSITIONS = int(os.getenv("PERSONAL_MAX_OPEN_POSITIONS", "10"))
@@ -307,17 +309,24 @@ def _ensure_personal_signal_table(conn):
             universe TEXT,
             take_profit_pct REAL,
             stop_loss_pct REAL,
+            max_hold_days INTEGER,
+            buy_date TEXT,
             scan_date TEXT,
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
         """
     )
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(personal_signal_meta)").fetchall()}
+    if "max_hold_days" not in existing:
+        conn.execute("ALTER TABLE personal_signal_meta ADD COLUMN max_hold_days INTEGER")
+    if "buy_date" not in existing:
+        conn.execute("ALTER TABLE personal_signal_meta ADD COLUMN buy_date TEXT")
 
 
 def _default_strategy(universe):
     if universe == RUSSELL_UNIVERSE:
-        return RUSSELL_TAKE_PROFIT_PCT, RUSSELL_STOP_LOSS_PCT
-    return TAKE_PROFIT_PCT, STOP_LOSS_PCT
+        return RUSSELL_TAKE_PROFIT_PCT, RUSSELL_STOP_LOSS_PCT, RUSSELL_MAX_HOLD_DAYS
+    return TAKE_PROFIT_PCT, STOP_LOSS_PCT, MAX_HOLD_DAYS
 
 
 def _get_entry_context(ticker):
@@ -325,7 +334,7 @@ def _get_entry_context(ticker):
     _ensure_personal_signal_table(conn)
     row = conn.execute(
         """
-        SELECT close_price, scan_date, universe, take_profit_pct, stop_loss_pct
+        SELECT close_price, scan_date, universe, take_profit_pct, stop_loss_pct, max_hold_days
         FROM scan_results
         WHERE ticker = ? AND scan_date >= date('now', ?)
         ORDER BY scan_date DESC
@@ -336,7 +345,7 @@ def _get_entry_context(ticker):
     if not row:
         row = conn.execute(
             """
-            SELECT entry_price, entry_date, universe, take_profit_pct, stop_loss_pct
+            SELECT entry_price, entry_date, universe, take_profit_pct, stop_loss_pct, max_hold_days
             FROM signal_positions
             WHERE ticker = ? AND entry_date >= date('now', ?)
             ORDER BY entry_date DESC
@@ -348,13 +357,14 @@ def _get_entry_context(ticker):
     if not row:
         return None
     universe = row[2] or SP500_UNIVERSE
-    default_tp, default_sl = _default_strategy(universe)
+    default_tp, default_sl, default_max_hold = _default_strategy(universe)
     return {
         "scan_price": row[0],
         "scan_date": row[1],
         "universe": universe,
         "take_profit_pct": _to_float(row[3], default_tp),
         "stop_loss_pct": _to_float(row[4], default_sl),
+        "max_hold_days": _to_int(row[5], default_max_hold),
     }
 
 
@@ -363,19 +373,21 @@ def _save_personal_signal_meta(order):
     try:
         _ensure_personal_signal_table(conn)
         universe = order.get("universe") or SP500_UNIVERSE
-        default_tp, default_sl = _default_strategy(universe)
+        default_tp, default_sl, default_max_hold = _default_strategy(universe)
         conn.execute(
             """
             INSERT OR REPLACE INTO personal_signal_meta (
-                ticker, universe, take_profit_pct, stop_loss_pct, scan_date, updated_at
+                ticker, universe, take_profit_pct, stop_loss_pct,
+                max_hold_days, buy_date, scan_date, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            VALUES (?, ?, ?, ?, ?, date('now'), ?, CURRENT_TIMESTAMP)
             """,
             (
                 str(order.get("ticker", "")).upper(),
                 universe,
                 _to_float(order.get("take_profit_pct"), default_tp),
                 _to_float(order.get("stop_loss_pct"), default_sl),
+                _to_int(order.get("max_hold_days"), default_max_hold),
                 order.get("scan_date"),
             ),
         )
@@ -390,7 +402,7 @@ def _get_personal_strategy(ticker):
         _ensure_personal_signal_table(conn)
         row = conn.execute(
             """
-            SELECT universe, take_profit_pct, stop_loss_pct
+            SELECT universe, take_profit_pct, stop_loss_pct, max_hold_days, buy_date
             FROM personal_signal_meta
             WHERE ticker = ?
             """,
@@ -399,10 +411,16 @@ def _get_personal_strategy(ticker):
     finally:
         conn.close()
     if not row:
-        return SP500_UNIVERSE, TAKE_PROFIT_PCT, STOP_LOSS_PCT
+        return SP500_UNIVERSE, TAKE_PROFIT_PCT, STOP_LOSS_PCT, MAX_HOLD_DAYS, None
     universe = row[0] or SP500_UNIVERSE
-    default_tp, default_sl = _default_strategy(universe)
-    return universe, _to_float(row[1], default_tp), _to_float(row[2], default_sl)
+    default_tp, default_sl, default_max_hold = _default_strategy(universe)
+    return (
+        universe,
+        _to_float(row[1], default_tp),
+        _to_float(row[2], default_sl),
+        _to_int(row[3], default_max_hold),
+        row[4],
+    )
 
 
 def get_quote(ticker):
@@ -466,6 +484,7 @@ def get_holdings():
             value = _to_float(row.get("ovrs_stck_evlu_amt"), current_price * quantity)
             holdings.append({
                 "ticker": ticker,
+                "name": (row.get("ovrs_item_name") or "").strip(),
                 "quantity": quantity,
                 "available_quantity": _to_int(row.get("ord_psbl_qty"), quantity),
                 "entry_price": entry_price,
@@ -478,6 +497,86 @@ def get_holdings():
     for holding in holdings:
         deduped[holding["ticker"]] = holding
     return list(deduped.values()), summary
+
+
+def _open_order_from_row(row, exchange):
+    ticker = (row.get("pdno") or row.get("ovrs_pdno") or "").strip().upper()
+    quantity = _to_int(row.get("nccs_qty") or row.get("ft_ord_qty") or row.get("ord_qty"))
+    price = _to_float(
+        row.get("ft_ord_unpr3")
+        or row.get("ovrs_ord_unpr")
+        or row.get("ord_unpr")
+        or row.get("ft_ccld_unpr3")
+    )
+    side_code = (row.get("sll_buy_dvsn_cd") or "").strip()
+    side_name = (row.get("sll_buy_dvsn_cd_name") or row.get("sll_buy_dvsn_name") or "").strip()
+    if side_code == "02" or "매수" in side_name:
+        side = "buy"
+        side_label = "매수"
+    elif side_code == "01" or "매도" in side_name:
+        side = "sell"
+        side_label = "매도"
+    else:
+        side = ""
+        side_label = side_name or "주문"
+    return {
+        "ticker": ticker,
+        "name": (row.get("prdt_name") or row.get("ovrs_item_name") or "").strip(),
+        "quantity": quantity,
+        "price": price,
+        "value": price * quantity if price > 0 and quantity > 0 else 0.0,
+        "order_no": (row.get("odno") or row.get("ODNO") or "").strip(),
+        "exchange": (row.get("ovrs_excg_cd") or exchange or "").strip(),
+        "side": side,
+        "side_label": side_label,
+    }
+
+
+def _dedupe_orders(orders):
+    deduped = {}
+    for order in orders:
+        if not order["ticker"] or order["quantity"] <= 0:
+            continue
+        key = order["order_no"] or (
+            order["ticker"],
+            order["exchange"],
+            order["side"],
+            order["quantity"],
+            order["price"],
+        )
+        deduped[key] = order
+    return list(deduped.values())
+
+
+def get_recent_unfilled_orders(days=14):
+    end = datetime.datetime.now(tz=KST)
+    start = end - datetime.timedelta(days=days)
+    payload = _request(
+        "GET",
+        "/uapi/overseas-stock/v1/trading/inquire-ccnl",
+        "VTTS3035R",
+        params={
+            "CANO": ACCOUNT_NO,
+            "ACNT_PRDT_CD": ACCOUNT_PRODUCT_CODE,
+            "PDNO": "",
+            "ORD_STRT_DT": start.strftime("%Y%m%d"),
+            "ORD_END_DT": end.strftime("%Y%m%d"),
+            "SLL_BUY_DVSN": "00",
+            "CCLD_NCCS_DVSN": "00",
+            "OVRS_EXCG_CD": "",
+            "SORT_SQN": "DS",
+            "ORD_DT": "",
+            "ORD_GNO_BRNO": "",
+            "ODNO": "",
+            "CTX_AREA_NK200": "",
+            "CTX_AREA_FK200": "",
+        },
+    )
+    orders = []
+    for row in _as_list(payload.get("output")):
+        if _to_int(row.get("nccs_qty")) > 0:
+            orders.append(_open_order_from_row(row, row.get("ovrs_excg_cd") or ""))
+    return _dedupe_orders(orders)
 
 
 def get_open_orders():
@@ -497,15 +596,12 @@ def get_open_orders():
             },
         )
         for row in _as_list(payload.get("output")):
-            ticker = (row.get("pdno") or row.get("ovrs_pdno") or "").strip().upper()
-            quantity = _to_int(row.get("nccs_qty") or row.get("ft_ord_qty") or row.get("ord_qty"))
-            orders.append({
-                "ticker": ticker,
-                "quantity": quantity,
-                "order_no": (row.get("odno") or "").strip(),
-                "exchange": exchange,
-            })
-    return orders
+            orders.append(_open_order_from_row(row, exchange))
+    try:
+        orders.extend(get_recent_unfilled_orders())
+    except BrokerError:
+        pass
+    return _dedupe_orders(orders)
 
 
 def get_buying_power(ticker, exchange, price):
@@ -606,6 +702,7 @@ def preview_buy(ticker):
             "universe": entry_context["universe"],
             "take_profit_pct": entry_context["take_profit_pct"],
             "stop_loss_pct": entry_context["stop_loss_pct"],
+            "max_hold_days": entry_context["max_hold_days"],
             "scan_date": entry_context["scan_date"],
         }
     except BrokerError as exc:
@@ -724,11 +821,17 @@ def get_portfolio_status():
         return {"error": str(exc)}, []
 
     cash = buying_power["cash"]
-    total_equity = cash + sum(item["value"] for item in holdings)
+    reserved_order_value = sum(
+        item.get("value", 0.0)
+        for item in open_orders
+        if item.get("side") == "buy"
+    )
+    total_equity = cash + sum(item["value"] for item in holdings) + reserved_order_value
     return {
         "current_cash": cash,
         "total_equity": total_equity,
         "total_pnl_pct": _to_float(summary.get("tot_pftrt")),
+        "reserved_order_value": reserved_order_value,
         "open_orders": open_orders,
     }, holdings
 
@@ -982,8 +1085,15 @@ def check_positions():
         except BrokerError:
             continue
         pnl_pct = (quote["price"] / holding["entry_price"] - 1) * 100
-        _, take_profit_pct, stop_loss_pct = _get_personal_strategy(ticker)
-        if pnl_pct <= -stop_loss_pct or pnl_pct >= take_profit_pct:
+        _, take_profit_pct, stop_loss_pct, max_hold_days, buy_date = _get_personal_strategy(ticker)
+        should_sell = pnl_pct <= -stop_loss_pct or pnl_pct >= take_profit_pct
+        if not should_sell and max_hold_days and buy_date:
+            try:
+                entry_dt = datetime.date.fromisoformat(buy_date)
+                should_sell = (datetime.datetime.now(tz=KST).date() - entry_dt).days >= max_hold_days
+            except ValueError:
+                should_sell = False
+        if should_sell:
             order = {
                 "ticker": ticker,
                 "exchange": quote["exchange"],

@@ -12,7 +12,14 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, ReplyKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+    Update,
+)
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -52,7 +59,6 @@ def menu_buttons():
     return ReplyKeyboardMarkup(
         [[BUY_BUTTON, SELL_BUTTON], [STATUS_BUTTON, CHART_BUTTON], [SCAN_BUTTON, DIAG_BUTTON], [CANCEL_BUTTON]],
         resize_keyboard=True,
-        is_persistent=True,
     )
 
 
@@ -114,19 +120,32 @@ def format_status(status, positions):
         "[한투 모의계좌]",
         f"총액 ${status['total_equity']:,.2f} | {status['total_pnl_pct']:+.2f}%",
         f"현금 ${status['current_cash']:,.2f}",
-        "",
-        f"[보유 종목] {len(positions)}개",
     ]
+    reserved_order_value = status.get("reserved_order_value", 0.0)
+    if reserved_order_value:
+        lines.append(f"주문묶임 ${reserved_order_value:,.2f}")
+    lines.extend(["", f"[보유 종목] {len(positions)}개"])
     if not positions:
         lines.append("없음")
     for position in positions:
-        lines.append(f"{position['ticker']} {position['pnl_pct']:+.2f}%")
+        lines.append(
+            f"{position['ticker']} {position['quantity']}주 | "
+            f"평단 ${position['entry_price']:.2f} | "
+            f"현재 ${position['current_price']:.2f} | "
+            f"평가 ${position['value']:,.2f} | "
+            f"{position['pnl_pct']:+.2f}%"
+        )
     open_orders = status.get("open_orders") or []
     lines.extend(["", f"[미체결 주문] {len(open_orders)}개"])
     if not open_orders:
         lines.append("없음")
     for order in open_orders:
-        lines.append(f"{order['ticker']} {order['quantity']}주")
+        price = order.get("price", 0.0)
+        value = order.get("value", 0.0)
+        side_label = order.get("side_label") or "주문"
+        price_text = f" @ ${price:.2f}" if price else ""
+        value_text = f" | ${value:,.2f}" if value else ""
+        lines.append(f"{order['ticker']} {side_label} {order['quantity']}주{price_text}{value_text}")
     return "\n".join(lines)
 
 
@@ -200,7 +219,7 @@ def format_scan_results(results):
             continue
         lines.append("")
         lines.append(f"[{universe}] {len(items)}개")
-        for item in sorted(items, key=lambda value: value["ticker"]):
+        for item in sorted(items, key=lambda value: -(value.get("relative_strength_26w") or 0)):
             industry = item.get("industry")
             sector = item.get("sector")
             company_type = None
@@ -220,7 +239,7 @@ def chart_link(ticker):
 async def send_scan_charts(update: Update, results):
     message = update.effective_message
     chart_items = [
-        item for item in sorted(results, key=lambda value: value["ticker"])
+        item for item in sorted(results, key=lambda value: -(value.get("relative_strength_26w") or 0))
         if item.get("chart_path") and os.path.exists(item["chart_path"])
     ]
     for start in range(0, len(chart_items), 10):
@@ -364,7 +383,8 @@ async def begin_buy(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_tick
         f"{ticker} ({result.get('universe', 'S&P500')}) {result['quantity']}주\n"
         f"가격 ${result['price']:.2f}\n"
         f"합계 ${result['amount']:,.2f}\n"
-        f"전략 +{result.get('take_profit_pct', 60):.0f}%/-{result.get('stop_loss_pct', 13):.0f}%",
+        f"전략 +{result.get('take_profit_pct', 57):.0f}%/-{result.get('stop_loss_pct', 14):.0f}\n"
+        f"최대 보유 {result.get('max_hold_days', 168)}일",
         reply_markup=confirmation_buttons(token),
     )
 
@@ -496,7 +516,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if text == CANCEL_BUTTON:
         context.user_data.pop("awaiting_ticker", None)
-        await update.message.reply_text("취소됨.", reply_markup=menu_buttons())
+        await update.message.reply_text("취소됨.", reply_markup=ReplyKeyboardRemove())
         return
 
     action = context.user_data.pop("awaiting_ticker", None)

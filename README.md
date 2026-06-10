@@ -2,7 +2,7 @@
 
 Telegram private bot for a Korea Investment & Securities paper account.
 
-It scans S&P 500/Russell 2000 weekly Ichimoku breakouts, shows charts, checks a KIS paper account, places manual confirmed paper orders, and runs simple take-profit/stop-loss monitoring.
+It scans S&P 500/Russell 2000 weekly Ichimoku breakouts, ranks candidates by relative strength, shows charts, checks a KIS paper account, places manual confirmed paper orders, and monitors take-profit/stop-loss/max-hold exits.
 
 ## Safety Defaults
 

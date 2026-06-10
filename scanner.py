@@ -14,6 +14,7 @@ os.environ.setdefault("MPLCONFIGDIR", "/tmp/matplotlib")
 import matplotlib
 matplotlib.use('Agg') # UI 없이 이미지 저장용
 import mplfinance as mpf
+import matplotlib.pyplot as plt
 from datetime import datetime
 from io import StringIO
 import database_setup
@@ -32,10 +33,14 @@ SP500_UNIVERSE = "S&P500"
 RUSSELL2000_UNIVERSE = "Russell2000"
 SP500_MIN_AVG_WEEKLY_VOLUME = int(os.getenv("SP500_MIN_AVG_WEEKLY_VOLUME", "2500000"))
 RUSSELL_MIN_AVG_WEEKLY_VOLUME = int(os.getenv("RUSSELL_MIN_AVG_WEEKLY_VOLUME", "1000000"))
-SP500_TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "60"))
-SP500_STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "13"))
+SP500_TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "57"))
+SP500_STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "14"))
 RUSSELL_TAKE_PROFIT_PCT = float(os.getenv("RUSSELL_TAKE_PROFIT_PCT", "80"))
-RUSSELL_STOP_LOSS_PCT = float(os.getenv("RUSSELL_STOP_LOSS_PCT", "20"))
+RUSSELL_STOP_LOSS_PCT = float(os.getenv("RUSSELL_STOP_LOSS_PCT", "18"))
+SP500_MAX_HOLD_DAYS = int(os.getenv("MAX_HOLD_DAYS", "168"))
+RUSSELL_MAX_HOLD_DAYS = int(os.getenv("RUSSELL_MAX_HOLD_DAYS", str(SP500_MAX_HOLD_DAYS)))
+RELATIVE_STRENGTH_WEEKS = int(os.getenv("RELATIVE_STRENGTH_WEEKS", "26"))
+MAX_RELATIVE_STRENGTH_CANDIDATES = int(os.getenv("MAX_RELATIVE_STRENGTH_CANDIDATES", "10"))
 
 IWM_HOLDINGS_URL = (
     "https://www.ishares.com/ch/professionelle-anleger/de/produkte/239710/"
@@ -98,35 +103,75 @@ def calculate_ichimoku(df):
     low_26 = df['Low'].rolling(26).min()
     kijun = (high_26 + low_26) / 2
     
-    span_a = ((tenkan + kijun) / 2).shift(26)
+    span_a_projected = (tenkan + kijun) / 2
+    span_a = span_a_projected.shift(26)
     
     high_52 = df['High'].rolling(52).max()
     low_52 = df['Low'].rolling(52).min()
-    span_b = ((high_52 + low_52) / 2).shift(26)
+    span_b_projected = (high_52 + low_52) / 2
+    span_b = span_b_projected.shift(26)
     
     df['cloud_top'] = pd.concat([span_a, span_b], axis=1).max(axis=1)
     df['cloud_bottom'] = pd.concat([span_a, span_b], axis=1).min(axis=1)
     df['span_a'] = span_a
     df['span_b'] = span_b
+    df['span_a_projected'] = span_a_projected
+    df['span_b_projected'] = span_b_projected
     return df
+
+def draw_cloud(ax, x_values, span_a, span_b):
+    span_a = pd.Series(span_a, dtype=float)
+    span_b = pd.Series(span_b, dtype=float)
+    valid = span_a.notna() & span_b.notna()
+    if not valid.any():
+        return
+    bullish = valid & (span_a >= span_b)
+    bearish = valid & (span_a < span_b)
+    ax.plot(x_values, span_a.values, color='#2ca02c', linewidth=0.8, alpha=0.75)
+    ax.plot(x_values, span_b.values, color='#d62728', linewidth=0.8, alpha=0.75)
+    ax.fill_between(
+        x_values,
+        span_a.values,
+        span_b.values,
+        where=bullish.values,
+        color='#2ca02c',
+        alpha=0.18,
+        interpolate=True,
+    )
+    ax.fill_between(
+        x_values,
+        span_a.values,
+        span_b.values,
+        where=bearish.values,
+        color='#d62728',
+        alpha=0.18,
+        interpolate=True,
+    )
 
 def generate_chart(ticker, df):
     # 최근 100주 데이터만 시각화
     plot_df = df.tail(100).copy()
-    
-    # 일목균형표 구름대 플롯 추가
-    icls = [
-        mpf.make_addplot(plot_df['span_a'], color='green', alpha=0.3),
-        mpf.make_addplot(plot_df['span_b'], color='red', alpha=0.3)
-    ]
-    
     chart_path = CHART_DIR / f"{ticker}_{datetime.now().strftime('%Y%m%d')}.png"
-    
-    # fill_between을 사용하여 구름대 색상 칠하기
-    mpf.plot(plot_df, type='candle', style='yahoo', addplot=icls, 
-             fill_between=dict(y1=plot_df['span_a'].values, y2=plot_df['span_b'].values, alpha=0.2, color='gray'),
-             title=f"{ticker} Weekly Ichimoku",
-             savefig=dict(fname=chart_path, bbox_inches='tight', pad_inches=0.04))
+
+    fig, axes = mpf.plot(
+        plot_df,
+        type='candle',
+        style='yahoo',
+        title=f"{ticker} Weekly Ichimoku",
+        returnfig=True,
+        ylabel='Price',
+    )
+    ax = axes[0]
+    historical_x = list(range(len(plot_df)))
+    draw_cloud(ax, historical_x, plot_df['span_a'], plot_df['span_b'])
+
+    future_span_a = df['span_a_projected'].tail(26).reset_index(drop=True)
+    future_span_b = df['span_b_projected'].tail(26).reset_index(drop=True)
+    future_x = list(range(len(plot_df), len(plot_df) + len(future_span_a)))
+    draw_cloud(ax, future_x, future_span_a, future_span_b)
+    ax.set_xlim(-1, len(plot_df) + len(future_span_a))
+    fig.savefig(chart_path, bbox_inches='tight', pad_inches=0.04)
+    plt.close(fig)
     
     return str(chart_path)
 
@@ -171,11 +216,42 @@ def normalize_weekly_data(df):
     if df.empty:
         return df
     if isinstance(df.columns, pd.MultiIndex):
-        df = df.droplevel(1, axis=1)
+        required = ['Close', 'High', 'Low', 'Volume']
+        first_try = df.droplevel(1, axis=1)
+        if set(required).issubset(first_try.columns):
+            df = first_try
+        else:
+            df = df.droplevel(0, axis=1)
     required = ['Close', 'High', 'Low', 'Volume']
     if not set(required).issubset(df.columns):
         return pd.DataFrame()
     return df.dropna(subset=required)
+
+def download_benchmark_weekly(ticker):
+    data = yf.download(
+        ticker,
+        period="2y",
+        interval="1wk",
+        progress=False,
+        auto_adjust=False,
+    )
+    return normalize_weekly_data(data)
+
+def weekly_return_pct(df, weeks=RELATIVE_STRENGTH_WEEKS):
+    if df.empty or len(df) <= weeks:
+        return None
+    base = float(df['Close'].iloc[-weeks - 1])
+    current = float(df['Close'].iloc[-1])
+    if base <= 0:
+        return None
+    return ((current / base) - 1.0) * 100
+
+def relative_strength_26w(df, benchmark_df):
+    stock_ret = weekly_return_pct(df)
+    benchmark_ret = weekly_return_pct(benchmark_df)
+    if stock_ret is None or benchmark_ret is None:
+        return None
+    return stock_ret - benchmark_ret
 
 def download_weekly_data(tickers, chunk_size=100):
     downloaded = {}
@@ -211,13 +287,23 @@ def clear_scan_results(universe=None):
     conn.commit()
     conn.close()
 
-def scan_universe(tickers, universe, min_avg_weekly_volume, take_profit_pct, stop_loss_pct):
+def scan_universe(
+    tickers,
+    universe,
+    min_avg_weekly_volume,
+    take_profit_pct,
+    stop_loss_pct,
+    max_hold_days,
+    benchmark_ticker,
+):
     if not tickers:
         print(f"[{universe}] 티커 목록이 비어있습니다.")
         return []
 
     print(f"[{universe}] {len(tickers)}개 종목 스캔 시작")
     data = download_weekly_data(tickers)
+    benchmark_df = download_benchmark_weekly(benchmark_ticker)
+    candidates = []
     results = []
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
@@ -243,51 +329,85 @@ def scan_universe(tickers, universe, min_avg_weekly_volume, take_profit_pct, sto
 
             if prev_close <= prev_cloud_top and close > cloud_top:
                 print(f"[{universe}] 돌파 포착: {ticker}")
-                is_growth, growth_pct = check_revenue_growth(ticker)
-                if not is_growth:
-                    print(f"  -> 매출 역성장(또는 데이터 부족)으로 제외: {growth_pct:.2f}%")
+                rs26 = relative_strength_26w(df, benchmark_df)
+                if rs26 is None:
+                    print(f"  -> 상대강도 계산 실패로 제외")
                     continue
-
-                info = get_company_info(ticker)
-                low52 = info.get('fiftyTwoWeekLow', 0)
-                high52 = info.get('fiftyTwoWeekHigh', 0)
-                pos_pct = 0.0
-                if high52 > low52:
-                    pos_pct = ((close - low52) / (high52 - low52)) * 100
-                pos_str = f"52주 최저~최고의 {pos_pct:.1f}% 지점"
-
-                market_cap = info.get('marketCap', 0)
-                market_cap_str = f"${market_cap / 1_000_000_000:.1f}B" if market_cap else "N/A"
-                chart_path = generate_chart(ticker, df)
-
-                scan_item = {
+                candidates.append({
                     'ticker': ticker,
                     'close': close,
-                    'sector': info.get('sector', 'Unknown'),
-                    'industry': info.get('industry', 'Unknown'),
-                    'market_cap': market_cap_str,
-                    'pe': info.get('trailingPE', 0.0),
-                    'rev_growth': growth_pct,
-                    'pos_52w': pos_str,
-                    'chart_path': chart_path,
-                    'universe': universe,
-                    'take_profit_pct': take_profit_pct,
-                    'stop_loss_pct': stop_loss_pct,
-                }
-                results.append(scan_item)
+                    'df': df,
+                    'relative_strength_26w': rs26,
+                })
 
-                cursor.execute('''
-                    INSERT OR REPLACE INTO scan_results (
-                        ticker, scan_date, close_price, sector, industry, market_cap,
-                        pe_ratio, rev_growth_yoy, fifty_two_week_pos, universe,
-                        take_profit_pct, stop_loss_pct
-                    )
-                    VALUES (?, date('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (
-                    ticker, close, info.get('sector', 'Unknown'), info.get('industry', 'Unknown'),
-                    market_cap_str, info.get('trailingPE', 0.0), growth_pct, pos_str,
-                    universe, take_profit_pct, stop_loss_pct,
-                ))
+        except Exception as e:
+            print(f"[{universe}] 처리 실패 {ticker}: {e}")
+            continue
+
+    candidates.sort(key=lambda item: item['relative_strength_26w'], reverse=True)
+    print(
+        f"[{universe}] 상대강도 상위 {MAX_RELATIVE_STRENGTH_CANDIDATES}/{len(candidates)}개 사용 "
+        f"(기준 {benchmark_ticker})"
+    )
+
+    for candidate in candidates:
+        if len(results) >= MAX_RELATIVE_STRENGTH_CANDIDATES:
+            break
+        ticker = candidate['ticker']
+        close = candidate['close']
+        df = candidate['df']
+        rs26 = candidate['relative_strength_26w']
+        try:
+            print(f"[{universe}] 후보 확정: {ticker} RS26 {rs26:+.2f}%")
+            is_growth, growth_pct = check_revenue_growth(ticker)
+            if not is_growth:
+                print(f"  -> 매출 역성장(또는 데이터 부족)으로 제외: {growth_pct:.2f}%")
+                continue
+
+            info = get_company_info(ticker)
+            low52 = info.get('fiftyTwoWeekLow', 0)
+            high52 = info.get('fiftyTwoWeekHigh', 0)
+            pos_pct = 0.0
+            if high52 > low52:
+                pos_pct = ((close - low52) / (high52 - low52)) * 100
+            pos_str = f"52주 최저~최고의 {pos_pct:.1f}% 지점"
+
+            market_cap = info.get('marketCap', 0)
+            market_cap_str = f"${market_cap / 1_000_000_000:.1f}B" if market_cap else "N/A"
+            chart_path = generate_chart(ticker, df)
+
+            scan_item = {
+                'ticker': ticker,
+                'close': close,
+                'sector': info.get('sector', 'Unknown'),
+                'industry': info.get('industry', 'Unknown'),
+                'market_cap': market_cap_str,
+                'pe': info.get('trailingPE', 0.0),
+                'rev_growth': growth_pct,
+                'pos_52w': pos_str,
+                'chart_path': chart_path,
+                'universe': universe,
+                'take_profit_pct': take_profit_pct,
+                'stop_loss_pct': stop_loss_pct,
+                'relative_strength_26w': rs26,
+                'benchmark_ticker': benchmark_ticker,
+                'max_hold_days': max_hold_days,
+            }
+            results.append(scan_item)
+
+            cursor.execute('''
+                INSERT OR REPLACE INTO scan_results (
+                    ticker, scan_date, close_price, sector, industry, market_cap,
+                    pe_ratio, rev_growth_yoy, fifty_two_week_pos, universe,
+                    take_profit_pct, stop_loss_pct, relative_strength_26w,
+                    benchmark_ticker, max_hold_days
+                )
+                VALUES (?, date('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                ticker, close, info.get('sector', 'Unknown'), info.get('industry', 'Unknown'),
+                market_cap_str, info.get('trailingPE', 0.0), growth_pct, pos_str,
+                universe, take_profit_pct, stop_loss_pct, rs26, benchmark_ticker, max_hold_days,
+            ))
 
         except Exception as e:
             print(f"[{universe}] 처리 실패 {ticker}: {e}")
@@ -308,6 +428,8 @@ def run_weekly_scan():
         SP500_MIN_AVG_WEEKLY_VOLUME,
         SP500_TAKE_PROFIT_PCT,
         SP500_STOP_LOSS_PCT,
+        SP500_MAX_HOLD_DAYS,
+        "SPY",
     )
     print(f"[{datetime.now()}] S&P500 주간 스캔 완료. 총 {len(results)}개 종목 발굴.")
     return results
@@ -325,6 +447,8 @@ def run_combined_weekly_scan():
         SP500_MIN_AVG_WEEKLY_VOLUME,
         SP500_TAKE_PROFIT_PCT,
         SP500_STOP_LOSS_PCT,
+        SP500_MAX_HOLD_DAYS,
+        "SPY",
     )
 
     russell_tickers = [ticker for ticker in get_russell2000_tickers() if ticker not in sp500_set]
@@ -334,6 +458,8 @@ def run_combined_weekly_scan():
         RUSSELL_MIN_AVG_WEEKLY_VOLUME,
         RUSSELL_TAKE_PROFIT_PCT,
         RUSSELL_STOP_LOSS_PCT,
+        RUSSELL_MAX_HOLD_DAYS,
+        "IWM",
     ))
 
     print(f"[{datetime.now()}] 통합 주간 스캔 완료. 총 {len(results)}개 종목 발굴.")

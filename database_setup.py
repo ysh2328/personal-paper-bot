@@ -106,14 +106,20 @@ def initialize_db(verbose=True):
             rev_growth_yoy REAL,
             fifty_two_week_pos TEXT,
             universe TEXT DEFAULT 'S&P500',
-            take_profit_pct REAL DEFAULT 60,
-            stop_loss_pct REAL DEFAULT 13
+            take_profit_pct REAL DEFAULT 57,
+            stop_loss_pct REAL DEFAULT 14,
+            relative_strength_26w REAL,
+            benchmark_ticker TEXT,
+            max_hold_days INTEGER
         )
     ''')
     ensure_columns(cursor, 'scan_results', {
         'universe': "TEXT DEFAULT 'S&P500'",
-        'take_profit_pct': 'REAL DEFAULT 60',
-        'stop_loss_pct': 'REAL DEFAULT 13',
+        'take_profit_pct': 'REAL DEFAULT 57',
+        'stop_loss_pct': 'REAL DEFAULT 14',
+        'relative_strength_26w': 'REAL',
+        'benchmark_ticker': 'TEXT',
+        'max_hold_days': 'INTEGER',
     })
 
     # 리딩방 모드: 금액 없이 "추천 후 샀다고 가정"한 현재 신호
@@ -131,14 +137,20 @@ def initialize_db(verbose=True):
             fifty_two_week_pos TEXT,
             chart_path TEXT,
             universe TEXT DEFAULT 'S&P500',
-            take_profit_pct REAL DEFAULT 60,
-            stop_loss_pct REAL DEFAULT 13
+            take_profit_pct REAL DEFAULT 57,
+            stop_loss_pct REAL DEFAULT 14,
+            relative_strength_26w REAL,
+            benchmark_ticker TEXT,
+            max_hold_days INTEGER
         )
     ''')
     ensure_columns(cursor, 'signal_positions', {
         'universe': "TEXT DEFAULT 'S&P500'",
-        'take_profit_pct': 'REAL DEFAULT 60',
-        'stop_loss_pct': 'REAL DEFAULT 13',
+        'take_profit_pct': 'REAL DEFAULT 57',
+        'stop_loss_pct': 'REAL DEFAULT 14',
+        'relative_strength_26w': 'REAL',
+        'benchmark_ticker': 'TEXT',
+        'max_hold_days': 'INTEGER',
     })
 
     # 리딩방 모드: 종료된 추천 기록
@@ -160,14 +172,20 @@ def initialize_db(verbose=True):
             rev_growth_yoy REAL,
             fifty_two_week_pos TEXT,
             universe TEXT DEFAULT 'S&P500',
-            take_profit_pct REAL DEFAULT 60,
-            stop_loss_pct REAL DEFAULT 13
+            take_profit_pct REAL DEFAULT 57,
+            stop_loss_pct REAL DEFAULT 14,
+            relative_strength_26w REAL,
+            benchmark_ticker TEXT,
+            max_hold_days INTEGER
         )
     ''')
     ensure_columns(cursor, 'signal_history', {
         'universe': "TEXT DEFAULT 'S&P500'",
-        'take_profit_pct': 'REAL DEFAULT 60',
-        'stop_loss_pct': 'REAL DEFAULT 13',
+        'take_profit_pct': 'REAL DEFAULT 57',
+        'stop_loss_pct': 'REAL DEFAULT 14',
+        'relative_strength_26w': 'REAL',
+        'benchmark_ticker': 'TEXT',
+        'max_hold_days': 'INTEGER',
     })
 
     conn.commit()
